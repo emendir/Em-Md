@@ -37,16 +37,19 @@ from typing import Iterable, Tuple, Optional
 # Fence and inline code masking:
 FENCED_BLOCK_RE = re.compile(
     r"""
-    (^|\n)           # start or newline
-    (`{3,}|~{3,})    # fence
-    [^\n]*\n         # info string (optional) to end of line
-    .*?              # block content (non-greedy)
-    \n\2\s*?(?=\n|$) # closing fence (same ticks/tilde), allow trailing space
+    (^|\n)                # line start
+    (?P<fence>`{3,}|~{3,}) # opening fence (``` or ~~~)
+    [^\n]*\n               # rest of opening line
+    (?:.*?\n)*?            # block content, non-greedy, multiline
+    (?P=fence)[ \t]*\n?    # matching closing fence
     """,
-    re.DOTALL | re.VERBOSE,
+    re.VERBOSE,
 )
 
-INLINE_CODE_RE = re.compile(r"(`+)([^`]*?)\1")
+INLINE_CODE_RE = re.compile(
+    # match equal number of backticks, not followed by another `
+    r"(`+)([^`]*?)\1(?!`)",
+)
 
 # turn into two patterns: image and normal link
 # Markdown inline images:
@@ -116,6 +119,14 @@ HTML_ATTR_RE = re.compile(
 # -----------------------
 
 
+def is_absolute_path(url: str) -> bool:
+    """Heuristic: relative if it doesn’t start with a scheme, #, mailto:, data:, //, or / (for project-root absolute we *do* consider / absolute)."""
+    u = url.strip()
+    if u.startswith("/"):
+        return True
+    return False
+
+
 def is_relative_path(url: str) -> bool:
     """Heuristic: relative if it doesn’t start with a scheme, #, mailto:, data:, //, or / (for project-root absolute we *do* consider / absolute)."""
     u = url.strip()
@@ -176,6 +187,34 @@ def to_root_absolute(
     return f"<{new}>" if wrapped else new
 
 
+def to_relative(url: str, root: Path, file_dir: Path) -> str:
+    """
+    Convert a root-absolute (/foo/bar.png) or file:/// path that points
+    inside the project into a relative path from file_dir.
+    """
+    wrapped = url.startswith("<") and url.endswith(">")
+    core = url[1:-1] if wrapped else url
+
+    path_part, qfrag = split_query_fragment(core)
+
+    # Handle file://
+    if core.startswith("file://"):
+        abs_fs = Path(core[7:]).resolve()
+    elif core.startswith("/"):  # root-absolute
+        abs_fs = (root / path_part.lstrip("/")).resolve()
+    else:
+        return url  # not an absolute we handle
+
+    if not abs_fs.exists():
+        return url  # leave it untouched if the file doesn’t exist
+
+    rel = os.path.relpath(abs_fs, start=file_dir)
+    new = rel.replace(os.sep, "/")  # POSIX style
+    if qfrag:
+        new += qfrag
+    return f"<{new}>" if wrapped else new
+
+
 def split_query_fragment(s: str) -> Tuple[str, str]:
     # Split off ?query and/or #fragment conservatively
     m = re.match(r"^(.*?)([\?#].*)$", s)
@@ -189,58 +228,73 @@ def split_query_fragment(s: str) -> Tuple[str, str]:
 # -----------------------
 
 
-MASK = "\uffff"  # sentinel to mask code chunks
+MASK = "\uffff"
 
 
-def mask_code(text: str) -> Tuple[str, list[str]]:
-    """Mask fenced and inline code to avoid accidental rewriting inside code."""
-    masked: list[str] = []
+def mask_code(text: str) -> tuple[str, list[str]]:
+    masked = []
+    counter = 0
 
-    def _store(m: re.Match) -> str:
+    def _store(m):
+        nonlocal counter
         masked.append(m.group(0))
-        return MASK
+        token = f"{MASK}{counter}{MASK}"
+        counter += 1
+        return token
 
-    # Mask fenced blocks first
     text = FENCED_BLOCK_RE.sub(_store, text)
-    # Then inline code (can be many)
     text = INLINE_CODE_RE.sub(_store, text)
     return text, masked
 
 
 def unmask_code(text: str, masked: list[str]) -> str:
-    for chunk in masked:
-        text = text.replace(MASK, chunk, 1)
+    for i, chunk in enumerate(masked):
+        token = f"{MASK}{i}{MASK}"
+        text = text.replace(token, chunk, 1)
     return text
 
 
 def rewrite_markdown(
-    text: str, root: Path, file_dir: Path, url_base: Optional[str], file_urls: bool
+    text: str,
+    root: Path,
+    file_dir: Path,
+    url_base: Optional[str],
+    file_urls: bool,
+    mode: str = "to-absolute",
 ) -> str:
     masked_text, masked_chunks = mask_code(text)
+
+    match mode:
+        case "to-absolute":
+
+            def url_rewriter(u):
+                return to_root_absolute(u, root, file_dir, url_base, file_urls)
+
+            def need_to_change_url(u):
+                return is_relative_path(u)
+        case "to-relative":
+
+            def url_rewriter(u):
+                return to_relative(u, root, file_dir)
+
+            def need_to_change_url(u):
+                return is_absolute_path(u)
+        case _:
+            raise ValueError(
+                f"mode must be 'to-absolute' or 'to-relative', not '{mode}'"
+            )
 
     # Inline images
     def _img_sub(m: re.Match) -> str:
         full = m.group(0)
         url = m.group("url")
-        return (
-            full.replace(
-                url, to_root_absolute(url, root, file_dir, url_base, file_urls)
-            )
-            if is_relative_path(url)
-            else full
-        )
+        return full.replace(url, url_rewriter(url)) if need_to_change_url(url) else full
 
     # Inline links
     def _link_sub(m: re.Match) -> str:
         full = m.group(0)
         url = m.group("url")
-        return (
-            full.replace(
-                url, to_root_absolute(url, root, file_dir, url_base, file_urls)
-            )
-            if is_relative_path(url)
-            else full
-        )
+        return full.replace(url, url_rewriter(url)) if need_to_change_url(url) else full
 
     work = MD_IMAGE_RE.sub(_img_sub, masked_text)
     work = MD_INLINE_LINK_RE.sub(_link_sub, work)
@@ -249,9 +303,9 @@ def rewrite_markdown(
     def _refdef_sub(m: re.Match) -> str:
         full = m.group(0)
         url = m.group("url")
-        if not is_relative_path(url):
+        if not need_to_change_url(url):
             return full
-        new = to_root_absolute(url, root, file_dir, url_base, file_urls)
+        new = url_rewriter(url)
         return full.replace(url, new, 1)
 
     work = MD_REFDEF_RE.sub(_refdef_sub, work)
@@ -264,8 +318,8 @@ def rewrite_markdown(
         def _attr_sub(a: re.Match) -> str:
             name = a.group("name")
             val = a.group("val")
-            if is_relative_path(val):
-                new_val = to_root_absolute(val, root, file_dir, url_base, file_urls)
+            if need_to_change_url(val):
+                new_val = url_rewriter(val)
                 return f'{name}="{html.escape(new_val, quote=True)}"'
             return a.group(0)
 
@@ -302,6 +356,12 @@ def main(argv: list[str] | None = None) -> int:
         description="Rewrite relative Markdown links to root-absolute."
     )
     ap.add_argument("--root", type=Path, required=True, help="Project root directory.")
+    ap.add_argument(
+        "--mode",
+        choices=["to-absolute", "to-relative"],
+        default="to-absolute",
+        help="Rewrite direction (default: to-absolute).",
+    )
     ap.add_argument(
         "--glob",
         action="append",
@@ -345,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             file_dir=path.parent.resolve(),
             url_base=args.url_base,
             file_urls=args.file_urls,
+            mode=args.mode,
         )
 
         if orig != new:
